@@ -244,6 +244,3 @@ jobs:
         with:
           subject-path: mxc-x64.zip
           create-storage-record: false
-
-          subject-path: mxc-x64.zip
-          create-storage-record: false
