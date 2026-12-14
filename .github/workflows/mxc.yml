@@ -104,18 +104,56 @@ jobs:
                       archive.extract(member,base,filter='data')
               component=part if part!='rust-std' else part+'-'+target
               shutil.copytree(base/stem/component,tools,dirs_exist_ok=True,ignore=shutil.ignore_patterns('manifest.in'))
-          vc=P(env['ProgramFiles'])/'Microsoft Visual Studio/2022/Enterprise/VC/Auxiliary/Build/vcvars64.bat'
           sdk='10.0.26100.0'
-          command='cmd.exe /d /u /c call "'+str(vc)+'" '+sdk+' -vcvars_ver=14.44 >nul && set'
-          variables=sp.check_output(command,cwd=base,env=env).decode('utf-16le')
-          env={k.upper():v for k,v in (s.split('=',1) for s in variables.splitlines() if '=' in s and not s.startswith('='))}
-          require(env['VCTOOLSVERSION'].startswith('14.44.') and env['WINDOWSSDKVERSION'].rstrip('\\')==sdk,'MSVC/SDK')
-          env['PATH']=str(tools/'bin')+';'+env['PATH']
-          native={}
-          for tool in ('cl.exe','link.exe','lib.exe','rc.exe','mt.exe'):
-              p=P(shutil.which(tool,path=env['PATH']))
-              require(('14.44.' if tool in ('cl.exe','link.exe','lib.exe') else sdk) in str(p),tool)
-              native[tool]=digest(p)
+          def setup_msvc():
+              require(env.get('ProgramFiles(x86)'),'ProgramFiles(x86) missing for vswhere')
+              locator=P(env['ProgramFiles(x86)'])/'Microsoft Visual Studio/Installer/vswhere.exe'
+              require(locator.is_file(),'vswhere.exe missing in Visual Studio Installer')
+              found=sp.run([locator,'-products','*','-property','installationPath','-utf8'],
+                           cwd=base,env=env,stdout=sp.PIPE,check=False)
+              require(not found.returncode,f'vswhere failed ({found.returncode})')
+              roots=found.stdout.decode('utf-8-sig').splitlines()
+              require(roots,'vswhere found no complete Visual Studio installations')
+              failures=[]
+              for root in roots:
+                  vs=P(root)
+                  vc=vs/'VC/Auxiliary/Build/vcvarsall.bat'
+                  try:
+                      require(vs.is_absolute() and vc.is_file(),'vcvarsall.bat missing')
+                      versions=sorted(p.name for p in (vs/'VC/Tools/MSVC').glob('*') if p.is_dir())
+                      require(any(v.startswith('14.44.') for v in versions),f'MSVC 14.44 missing, installed {versions}')
+                      command=r'cmd.exe /d /u /v:off /c call .\vcvarsall.bat x64 '+sdk+' -vcvars_ver=14.44 >nul && set'
+                      result=sp.run(command,executable=env['SystemRoot']+'/System32/cmd.exe',
+                                    cwd=vc.parent,env=env,stdout=sp.PIPE,check=False)
+                      require(not result.returncode,f'vcvarsall failed ({result.returncode}), check MSVC 14.44 and SDK {sdk}')
+                      lines=result.stdout.decode('utf-16le').splitlines()
+                      active={k.upper():v for k,v in (s.split('=',1) for s in lines if '=' in s and not s.startswith('='))}
+                      ver=active.get('VCTOOLSVERSION','').rstrip('\\')
+                      win=active.get('WINDOWSSDKVERSION','').rstrip('\\')
+                      require(ver in versions and ver.startswith('14.44.'),f'MSVC 14.44 required, active {ver!r}')
+                      require(win==sdk,f'Windows SDK {sdk} required, active {win!r}')
+                      msvc=vs/'VC/Tools/MSVC'/ver
+                      kits=P(active['WINDOWSSDKDIR'])
+                      require(P(active['VCTOOLSINSTALLDIR'])==msvc and kits.is_absolute(),'inconsistent VC/SDK roots')
+                      for var,folder,filename in (
+                          ('INCLUDE',msvc/'include','vcruntime.h'),('LIB',msvc/'lib/x64','libcmt.lib'),
+                          ('INCLUDE',kits/'Include'/sdk/'um','Windows.h'),('INCLUDE',kits/'Include'/sdk/'ucrt','stdio.h'),
+                          ('LIB',kits/'Lib'/sdk/'um/x64','kernel32.lib'),('LIB',kits/'Lib'/sdk/'ucrt/x64','libucrt.lib')):
+                          require(folder in [P(x) for x in active[var].split(';')] and (folder/filename).is_file(),
+                                  f'{var} missing or inactive: {folder/filename}')
+                      active['PATH']=str(tools/'bin')+';'+active['PATH']
+                      hashes={}
+                      for name in ('cl.exe','link.exe','lib.exe','rc.exe','mt.exe'):
+                          folder=msvc/'bin/Hostx64/x64' if name in ('cl.exe','link.exe','lib.exe') else kits/'bin'/sdk/'x64'
+                          path=shutil.which(name,path=active['PATH'])
+                          require(path and P(path)==folder/name,f'{name} expected in {folder}, resolved {path!r}')
+                          hashes[name]=digest(P(path))
+                      print(f'Validated {vs} / MSVC {ver} / SDK {win} / x64')
+                      return active,hashes
+                  except (RuntimeError,KeyError,OSError,UnicodeError) as err:
+                      failures.append(f'{vs} ({type(err).__name__}: {err})')
+              raise RuntimeError('No usable x64 installation for MSVC 14.44 + SDK '+sdk+' | '+' | '.join(failures))
+          env,native=setup_msvc()
           env['CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER']=shutil.which('link.exe',path=env['PATH'])
           cargo=tools/'bin/cargo.exe'
           rustc=tools/'bin/rustc.exe'
@@ -204,5 +242,8 @@ jobs:
           digest-mismatch: error
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
+          subject-path: mxc-x64.zip
+          create-storage-record: false
+
           subject-path: mxc-x64.zip
           create-storage-record: false
