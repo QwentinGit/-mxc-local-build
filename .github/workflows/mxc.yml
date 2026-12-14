@@ -1,0 +1,208 @@
+name: MXC 1.2.0 x64 - independent build
+'on':
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: 'Reviewed workflow repository commit (40 hex characters)'
+        type: string
+        required: true
+permissions: {}
+concurrency:
+  group: mxc-release-x64
+  cancel-in-progress: false
+jobs:
+  build:
+    if: >-
+      github.event.repository.visibility == 'public' &&
+      github.ref == 'refs/heads/main' && github.sha == inputs.revision &&
+      github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Fetch pinned public inputs, build offline with Cargo and inspect without loading
+        shell: python
+        run: |
+          import hashlib, json, os, re, shutil, struct, subprocess as sp, sys, tarfile, tempfile
+          import tomllib, urllib.request, zipfile
+          from pathlib import Path as P
+
+          def require(cond, label):
+              if not cond:
+                  raise RuntimeError(label)
+          def digest(p):
+              with p.open('rb') as f:
+                  return hashlib.file_digest(f,'sha256').hexdigest()
+          def download(url, path, sha):
+              with urllib.request.urlopen(url,timeout=120) as r, path.open('xb') as f:
+                  require(r.geturl().startswith('https://static.rust-lang.org/'),'unexpected mirror')
+                  shutil.copyfileobj(r,f)
+              require(digest(path)==sha,path.name)
+          def inspect_pe(p):
+              b=p.read_bytes()
+              require(b[:2]==b'MZ',p.name)
+              pos=struct.unpack_from('<I',b,60)[0]
+              require(b[pos:pos+6]==b'PE\x00\x00\x64\x86' and b[pos+24:pos+26]==b'\x0b\x02','PE x64')
+              require(bool(b[pos+23]&32)==(p.suffix=='.dll'),'PE type')
+              name=b'Microsoft.MXC\x00'
+              local=b'\x10\x00'+name
+              require(b.count(local)==1 and b'\x23\x00'+name not in b and b'Microsoft.MXC\x00\x13\x00\x01' not in b,'provider traits '+p.name)
+              return dict(sha256=digest(p),size=len(b),localOffset=b.index(local))
+          def check_provider(file):
+              expected='tracelogging::define_provider!(MXC_PROVIDER, "Microsoft.MXC");\npub const IS_UTC_ROUTED: bool = false;'
+              require(file.read_text().strip()==expected,'provider_def.rs')
+              pairs=re.findall(r'^cargo::rustc-env=MXC_BUILD_([A-Z_]+)=(.*)$',
+                               (file.parent.parent/'output').read_text(encoding='utf-8'),re.M)
+              want=dict(EVENT_KEYWORD='1',PRIVACY_TAG='0',CRITICAL_EVENT_KEYWORD='1',
+                        CRITICAL_PRIVACY_TAG='0',PRIVACY_PRODUCT='0',PRIVACY_DATA_CATEGORY='0',
+                        REQUIRED_COLLECTION_ELIGIBLE='0')
+              require(len(pairs)==7 and dict(pairs)==want,'unexpected event metadata')
+              return want
+
+          require(sys.platform=='win32' and os.environ['RUNNER_ARCH']=='X64','host')
+          require(sys.version_info[:3]==(3,12,10),'review Python image change')
+          sha='d666552e8d88074f337ac522973341221f5f15cb'
+          tree='4f78fc637757881babe57993de5d6158b7c98daa'
+          target='x86_64-pc-windows-msvc'
+          base=P(tempfile.mkdtemp(dir=os.environ['RUNNER_TEMP']))
+          repo=base/'m'
+          work=repo/'src'
+          tools=base/'r'
+          out=base/'t'
+          stage=base/'audit'
+          stage.mkdir()
+          env={k:os.environ[k] for k in ('SystemRoot','WINDIR','COMSPEC','PATHEXT','PATH','TEMP','TMP',
+              'ProgramFiles','ProgramFiles(x86)','ProgramW6432','ProgramData','USERPROFILE','LOCALAPPDATA',
+              'APPDATA','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS','OS','SystemDrive','PUBLIC',
+              'CommonProgramFiles','CommonProgramFiles(x86)','CommonProgramW6432') if k in os.environ}
+          env.update(GIT_TERMINAL_PROMPT='0',GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL=str(base/'gitconfig'))
+          def run(*argv,cwd=base):
+              return sp.check_output(argv,cwd=cwd,env=env).decode('utf-8').strip()
+          run('git','init','-q',str(repo))
+          def git(*args):
+              return run('git','-c','core.autocrlf=false','-c','core.longpaths=true',*args,cwd=repo)
+          git('fetch','-q','--no-tags','--depth=1','https://github.com/microsoft/mxc.git',sha)
+          git('checkout','-q','--detach',sha)
+          require(git('rev-parse','HEAD')==sha and git('rev-parse','HEAD^{tree}')==tree,'Git IDs')
+          git('fsck','--strict','--no-dangling')
+          pins={'src/Cargo.lock':'b363dd10e66961c40a9954d69b7a6e966016907a8309a1fbb769ddb921dfe122',
+                '.cargo/config.toml':'a2c33d393ad0cc6d5e35129e7681647ca2a49bbb573fd3f92726750f17e02da0',
+                'src/rust-toolchain.toml':'275062eba00918791725ac1fd75e15658853e2136610e285d32375578e29035b'}
+          require(all(digest(repo/k)==v for k,v in pins.items()),'source pins')
+          lock=tomllib.loads((work/'Cargo.lock').read_text(encoding='utf-8'))['package']
+          checks={p['name']+'-'+p['version']+'.crate':p['checksum'] for p in lock if 'source' in p}
+          require(len(checks)==345 and all(p.get('source','').endswith('crates.io-index') for p in lock if 'source' in p),'lock')
+          rust={'rustc':'15b3bf2a6896e70f1366aa10da369e5b2bdc4fea18e4e4246e6988391f81b4c2',
+                'rust-std':'44033314fb62651a71d527b77c2f4cc0e89120d5cb64090a852ec841f0850f92',
+                'cargo':'c692d568c988f7ea7788a22a6b8eea13d6ed6e767788e13adc9ac006b1bf83cb'}
+          for part,h in rust.items():
+              stem=part+'-1.93.1-'+target
+              path=base/(stem+'.tar.xz')
+              download('https://static.rust-lang.org/dist/2026-02-12/'+path.name,path,h)
+              with tarfile.open(path,'r|xz') as archive:
+                  for member in archive:
+                      require(member.isfile() or member.isdir(),'archive link')
+                      archive.extract(member,base,filter='data')
+              component=part if part!='rust-std' else part+'-'+target
+              shutil.copytree(base/stem/component,tools,dirs_exist_ok=True,ignore=shutil.ignore_patterns('manifest.in'))
+          vc=P(env['ProgramFiles'])/'Microsoft Visual Studio/2022/Enterprise/VC/Auxiliary/Build/vcvars64.bat'
+          sdk='10.0.26100.0'
+          command='cmd.exe /d /u /c call "'+str(vc)+'" '+sdk+' -vcvars_ver=14.44 >nul && set'
+          variables=sp.check_output(command,cwd=base,env=env).decode('utf-16le')
+          env={k.upper():v for k,v in (s.split('=',1) for s in variables.splitlines() if '=' in s and not s.startswith('='))}
+          require(env['VCTOOLSVERSION'].startswith('14.44.') and env['WINDOWSSDKVERSION'].rstrip('\\')==sdk,'MSVC/SDK')
+          env['PATH']=str(tools/'bin')+';'+env['PATH']
+          native={}
+          for tool in ('cl.exe','link.exe','lib.exe','rc.exe','mt.exe'):
+              p=P(shutil.which(tool,path=env['PATH']))
+              require(('14.44.' if tool in ('cl.exe','link.exe','lib.exe') else sdk) in str(p),tool)
+              native[tool]=digest(p)
+          env['CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER']=shutil.which('link.exe',path=env['PATH'])
+          cargo=tools/'bin/cargo.exe'
+          rustc=tools/'bin/rustc.exe'
+          key='MXC_TELEMETRY_COMPONENT_PATH'
+          env.update(CARGO_HOME=str(base/'h'),CARGO_TARGET_DIR=str(out),RUSTC=str(rustc),
+                     RC_PATH=shutil.which('rc.exe',path=env['PATH']),CARGO_TERM_COLOR='never')
+          env[key]=''
+          probe="import ctypes as c; k=c.WinDLL('kernel32',use_last_error=True); c.set_last_error(0); print(k.GetEnvironmentVariableW('MXC_TELEMETRY_COMPONENT_PATH',c.create_unicode_buffer(2),2),c.get_last_error())"
+          require(run(sys.executable,'-I','-c',probe)=='0 0','empty variable missing in child')
+          require([k for k in env if k.startswith('MXC_')]==[key] and env[key]=='','telemetry inputs')
+          rv=run(rustc,'-vV')
+          cv=run(cargo,'-V')
+          require('host: '+target in rv and 'release: 1.93.1' in rv and cv.startswith('cargo 1.93.1 '),'Rust version')
+          run(cargo,'fetch','--locked','--target',target,cwd=work)
+          crates={}
+          for f in (base/'h/registry/cache').glob('*/*.crate'):
+              require(f.name not in crates and digest(f)==checks.get(f.name),'crate '+f.name)
+              crates[f.name]=checks[f.name]
+          require(crates and not (out/target/'release').exists(),'fresh build expected')
+          env['CARGO_NET_OFFLINE']='true'
+          args=['build','--frozen','--release','--target',target,'-j','1','-p','mxc_ffi','-p','wxc']
+          with (base/'messages').open('wb') as messages:
+              sp.run([cargo,*args,'--message-format=json-render-diagnostics'],cwd=work,env=env,stdout=messages,check=True)
+          used=set()
+          for line in (base/'messages').read_bytes().splitlines():
+              item=json.loads(line)
+              if item['reason']=='compiler-artifact':
+                  manifest_path=P(item['manifest_path'])
+                  if manifest_path.is_relative_to(base/'h'):
+                      used.add(manifest_path.parent)
+                  else:
+                      require(manifest_path.is_relative_to(repo),'unexpected source path')
+          require(used and all(p.name+'.crate' in crates for p in used),'compiled crates')
+          notices=[]
+          for p in sorted(used):
+              for f in sorted(p.iterdir()):
+                  if f.is_file() and f.name.upper().startswith(('LICENSE','LICENCE','COPYING','NOTICE','COPYRIGHT')):
+                      notices.extend([p.name+'/'+f.name, f.read_bytes().decode('utf-8',errors='replace')])
+          (stage/'DEPENDENCIES.txt').write_bytes(('\n'.join(notices)).encode('utf-8'))
+          git('diff','--exit-code','--quiet','HEAD','--')
+          require(all(digest(repo/k)==v for k,v in pins.items()),'source changed')
+          release=out/target/'release'
+          provider,=release.glob('build/mxc-sdk-*/out/provider_def.rs')
+          metadata=check_provider(provider)
+          binaries={}
+          for name in ('mxc_ffi.dll','wxc-exec.exe'):
+              shutil.copyfile(release/name,stage/name)
+              binaries[name]=inspect_pe(stage/name)
+          for file in (provider,work/'Cargo.lock',repo/'LICENSE.md',repo/'.cargo/config.toml',work/'rust-toolchain.toml'):
+              shutil.copyfile(file,stage/file.name)
+          audit=dict(commit=sha,tree=tree,pins=pins,workflow=os.environ['GITHUB_SHA'],run=os.environ['GITHUB_RUN_ID'],
+                     image=os.environ['ImageVersion'],msvc=env['VCTOOLSVERSION'],sdk=sdk,tools=native,
+                     python=sys.version.split()[0],git=run('git','--version'),rust=rust,compiler=rv,cargo=cv,
+                     fetched=crates,compiled=sorted(p.name for p in used),args=args+['--message-format=json-render-diagnostics'],MXC_TELEMETRY_COMPONENT_PATH='',childProbe='present-empty',
+                     metadata=metadata,binaries=binaries,exitCode=0,strictLocalVerified=False,
+                     isolationVerified=False,authorized=False)
+          (stage/'audit.json').write_text(json.dumps(audit,indent=2,sort_keys=True),encoding='utf-8')
+          manifest=''.join(digest(p)+'  '+p.name+'\n' for p in sorted(stage.iterdir()))
+          (stage/'SHA256SUMS').write_bytes(manifest.encode())
+          bundle=P('mxc-x64.zip')
+          with zipfile.ZipFile(bundle,'x',zipfile.ZIP_DEFLATED) as z:
+              for p in sorted(stage.iterdir()):
+                  z.write(p,p.name)
+          require(bundle.stat().st_size<=48*1024**2,'artifact limit')
+          print('mxc-x64.zip sha256',digest(bundle))
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mxc-x64
+          path: mxc-x64.zip
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+
+  provenance:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: mxc-x64
+          digest-mismatch: error
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: mxc-x64.zip
+          create-storage-record: false
